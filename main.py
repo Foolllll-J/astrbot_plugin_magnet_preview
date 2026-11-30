@@ -22,6 +22,14 @@ MAX_FORWARD_DEPTH = 5
 _HEX40_RE = re.compile(r"[0-9A-Fa-f]{40}")
 _BASE32_RE = re.compile(r"[A-Za-z2-7]{32}")
 
+# info hash 分段，用于拼接被换行拆开的磁链
+_BTIH_PREFIX_RE = re.compile(
+    r"magnet:\?\s*xt\s*=\s*urn\s*:\s*btih\s*:\s*", re.IGNORECASE
+)
+_HASH_SEGMENT_RE = re.compile(r"[0-9A-Za-z]{1,40}")
+_HASH_GAP_RE = re.compile(r"[ \t\r\n]+")
+_HASH_MAX_LEN = 40
+
 # 40 位哈希中，仅以下字符可能由输入错误产生，其余字符不作替换
 _HASH_CHAR_REPAIR = str.maketrans(
     {"O": "0", "o": "0", "I": "1", "i": "1", "L": "1", "l": "1"}
@@ -412,8 +420,8 @@ class MagnetPreviewer(Star):
         url_spans = [m.span() for m in self._url_regex.finditer(text)]
 
         # 1. 提取磁力链接
-        for match in self._magnet_regex.finditer(text):
-            info_hash = _canonical_info_hash(match.group(1))
+        for prefix in _BTIH_PREFIX_RE.finditer(text):
+            info_hash = self._resolve_info_hash(text, prefix.end())
             if info_hash and info_hash not in seen_hashes:
                 links.append(f"magnet:?xt=urn:btih:{info_hash}")
                 seen_hashes.add(info_hash)
@@ -436,6 +444,43 @@ class MagnetPreviewer(Star):
                 seen_ed2k.add(ed2k_hash)
 
         return links
+
+    def _resolve_info_hash(self, text: str, pos: int) -> str | None:
+        """解析 btih: 之后的 info hash，返回大写哈希，失败返回 None。
+
+        连续 32-40 位按原规则校验；首段不足 32 位时跨空白拼接，结果须正好 40 位 hex。
+        """
+        segment = _HASH_SEGMENT_RE.match(text, pos)
+        if not segment:
+            return None
+
+        token = segment.group(0)
+        end = segment.end()
+        following = text[end] if end < len(text) else ""
+        followed_by_alnum = following.isascii() and following.isalnum()
+
+        if len(token) >= 32 and not followed_by_alnum:
+            info_hash = _canonical_info_hash(token)
+            if info_hash:
+                return info_hash
+        if len(token) >= 32:
+            # 长度达标但校验失败，视为残缺
+            return None
+
+        while len(token) < _HASH_MAX_LEN:
+            gap = _HASH_GAP_RE.match(text, end)
+            if not gap:
+                return None
+            # match(text, pos) 的 end() 已是绝对索引
+            segment = _HASH_SEGMENT_RE.match(text, gap.end())
+            if not segment:
+                return None
+            token += segment.group(0)
+            end = segment.end()
+
+        if len(token) != _HASH_MAX_LEN or not _HEX40_RE.fullmatch(token):
+            return None
+        return token.upper()
 
     def _is_span_in_url(
         self, span: Tuple[int, int], url_spans: List[Tuple[int, int]]
