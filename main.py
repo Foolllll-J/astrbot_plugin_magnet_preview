@@ -16,7 +16,9 @@ import astrbot.api.message_components as Comp
 from astrbot.api.message_components import Plain, Node, Nodes
 
 DEFAULT_WHATSLINK_URL = "https://whatslink.info"
-DEFAULT_TIMEOUT = 10
+# 握手本身可能耗时 5 秒以上，connect 需留足；连上后服务端响应只有几十毫秒
+REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=25, connect=15, sock_read=10)
+RETRY_DELAY = 0.5
 MAX_FORWARD_DEPTH = 5
 
 _HEX40_RE = re.compile(r"[0-9A-Fa-f]{40}")
@@ -131,8 +133,25 @@ class MagnetPreviewer(Star):
         )
         self._link_cache: dict = {}
         self._info_cache: dict = {}
+        self._session: aiohttp.ClientSession | None = None
+        self._session_lock = asyncio.Lock()
+
+    async def _get_session(self) -> aiohttp.ClientSession:
+        """复用长连接，避免每次请求都重新握手"""
+        if self._session is None or self._session.closed:
+            async with self._session_lock:
+                if self._session is None or self._session.closed:
+                    self._session = aiohttp.ClientSession(
+                        timeout=REQUEST_TIMEOUT,
+                        connector=aiohttp.TCPConnector(
+                            limit=16, keepalive_timeout=300
+                        ),
+                    )
+        return self._session
 
     async def terminate(self):
+        if self._session and not self._session.closed:
+            await self._session.close()
         logger.info("磁链预览插件已终止")
         await super().terminate()
 
@@ -579,10 +598,10 @@ class MagnetPreviewer(Star):
         """统一的磁链处理和展示流程"""
         all_results = []
         # 共用一个 session 并发请求，gather 按 links 顺序返回结果
-        async with aiohttp.ClientSession() as session:
-            fetched = await asyncio.gather(
-                *(self._fetch_magnet_info(session, link) for link in links)
-            )
+        session = await self._get_session()
+        fetched = await asyncio.gather(
+            *(self._fetch_magnet_info(session, link) for link in links)
+        )
 
         for link, data in zip(links, fetched):
             unresolved = bool(data) and self._is_unresolved_parse_result(data, link)
@@ -874,36 +893,53 @@ class MagnetPreviewer(Star):
             return cached
 
         params = {"url": magnet_link}
-        headers = {
-            "Accept": "application/json",
-            "User-Agent": "Mozilla/5.0 (MagnetPreviewer)",
-        }
-
-        try:
-            async with session.get(
-                self.api_url,
-                params=params,
-                headers=headers,
-                timeout=DEFAULT_TIMEOUT,
-            ) as resp:
-                if resp.status != 200:
-                    logger.error(f"API request failed with status: {resp.status}")
-                    return None
-                data = await resp.json()
-        except aiohttp.ClientError as e:
-            logger.error(f"Network error during API call: {e}")
-            return None
-        except Exception as e:
-            logger.error(f"An unexpected error occurred during fetch: {e}")
+        data = await self._request_api(session, params)
+        if not isinstance(data, dict):
             return None
 
         if (
-            isinstance(data, dict)
-            and not data.get("error")
+            not data.get("error")
             and not self._is_unresolved_parse_result(data, magnet_link)
         ):
             self._put_cached_info(magnet_link, data)
         return data
+
+    async def _request_api(
+        self, session: aiohttp.ClientSession, params: Dict
+    ) -> Dict | None:
+        """网络错误与 5xx 重试一次，业务错误不重试"""
+        headers = {
+            "Accept": "application/json",
+            "User-Agent": "Mozilla/5.0 (MagnetPreviewer)",
+        }
+        reason = ""
+        for attempt in range(2):
+            try:
+                async with session.get(
+                    self.api_url, params=params, headers=headers
+                ) as resp:
+                    if resp.status == 200:
+                        try:
+                            return await resp.json()
+                        except Exception as e:
+                            logger.error(f"API 返回内容无法解析: {e}")
+                            return None
+                    if resp.status < 500 and resp.status != 429:
+                        logger.error(f"API request failed with status: {resp.status}")
+                        return None
+                    reason = f"HTTP {resp.status}"
+            except (aiohttp.ClientError, asyncio.TimeoutError) as e:
+                reason = f"{type(e).__name__}: {e}"
+            except Exception as e:
+                logger.error(f"An unexpected error occurred during fetch: {e}")
+                return None
+
+            if attempt == 0:
+                logger.warning(f"API 请求失败（{reason}），重试一次")
+                await asyncio.sleep(RETRY_DELAY)
+
+        logger.error(f"API 请求失败: {reason}")
+        return None
 
     def _get_cached_info(self, magnet_link: str) -> Dict | None:
         cached = self._info_cache.get(magnet_link)
@@ -979,10 +1015,9 @@ class MagnetPreviewer(Star):
         if not screenshots_urls:
             return []
 
-        timeout = aiohttp.ClientTimeout(total=DEFAULT_TIMEOUT)
-        async with aiohttp.ClientSession(timeout=timeout) as session:
-            tasks = [self._fetch_image_bytes(session, url) for url in screenshots_urls]
-            results = await asyncio.gather(*tasks)
+        session = await self._get_session()
+        tasks = [self._fetch_image_bytes(session, url) for url in screenshots_urls]
+        results = await asyncio.gather(*tasks)
         return [result for result in results if result]
 
     async def _fetch_image_bytes(
